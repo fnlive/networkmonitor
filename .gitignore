@@ -1,0 +1,15 @@
+# Python virtual environments
+.venv/
+.venv-backup/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Log files
+*.log
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
