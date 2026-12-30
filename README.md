@@ -53,3 +53,37 @@ later increments.
 ```powershell
 py -m unittest -v
 ```
+
+## Network monitor – inkrementplan
+
+### Grundläggande övervakning — klart
+
+Kontrollera internetåtkomst med jämna mellanrum mot flera mål.
+Kontrollera gateway separat, så lokala nätverksproblem kan skiljas från problem med internetåtkomst.
+Logga resultat, när nedtid börjar, när anslutningen återkommer och avbrottets längd i en läsbar textfil.
+Konfigurera intervall, timeout, mål och loggfil.
+Implementerat i monitor.py, med körinstruktioner i README.md.
+
+### Robustare drift och loggning
+
+Minska falsklarm, exempelvis genom att kräva flera misslyckade kontroller i följd.
+Hantera omstart under ett pågående avbrott.
+Begränsa loggstorleken genom rotation.
+Testa avbrott, återhämtning och kortvariga störningar.
+
+### Container och TrueNAS
+
+Paketera skriptet i en container.
+Lägg konfiguration och loggar i externa volymer.
+Dokumentera start, åtkomst till loggen, tidszon och filrättigheter.
+
+### InfluxDB
+
+Skicka mätvärden, exempelvis tillgänglighet och svarstid, till InfluxDB.
+Behåll textloggen som lättläst historik.
+Låt övervakningen fortsätta fungera om databasen tillfälligt inte är tillgänglig.
+
+### Grafana
+
+Visa tillgänglighet, svarstid och avbrott över tid.
+Lägg till summeringar per tidsperiod, exempelvis antal avbrott och total nedtid per dygn eller månad.
