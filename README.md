@@ -21,6 +21,21 @@ each endpoint.
 py .\monitor.py --interval 15 --timeout 3 --log-file .\logs\fiber.log
 ```
 
+Till exempel använder robust lägesval två misslyckade kontroller och en
+lyckad kontroll som tröskel:
+
+```powershell
+py .\monitor.py --failure-threshold 2 --recovery-threshold 1
+```
+
+Standardvärdet för avbrott är 3 misslyckade kontroller i följd. Återhämtning
+kräver som standard 1 lyckad kontroll, men kan kräva flera med
+`--recovery-threshold`.
+
+`--log-max-bytes` och `--log-backups` styr rotation. Standard är 5 MiB per
+loggfil och 5 kvarvarande backupfiler. Filerna heter `network-monitor.log.1`,
+`network-monitor.log.2` och så vidare.
+
 By default, the script checks TCP port 443 on `1.1.1.1` and `8.8.8.8`. It also
 tries to detect and ping the default gateway (Windows and Linux); override the
 address with `--gateway 192.168.1.1`. The gateway result is logged separately
@@ -38,6 +53,11 @@ py .\monitor.py --target 1.1.1.1:443 --target example.com:443
 
 The log contains a result for each check and explicit `OUTAGE STARTED` and
 `CONNECTION RESTORED` entries, including the outage duration.
+
+An active outage is persisted in a sidecar state file next to the log. The
+default state file is `<log-file>.state.json`. Restarting the monitor during
+an outage resumes the same outage start time and records the full duration.
+Use `--state-file` to choose another path.
 
 ## What this measures
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import platform
@@ -21,6 +23,10 @@ from pathlib import Path
 DEFAULT_TARGETS = (("1.1.1.1", 443), ("8.8.8.8", 443))
 DEFAULT_INTERVAL = 30.0
 DEFAULT_TIMEOUT = 5.0
+DEFAULT_FAILURE_THRESHOLD = 3
+DEFAULT_RECOVERY_THRESHOLD = 1
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_LOG_BACKUPS = 5
 
 
 @dataclass(frozen=True)
@@ -39,33 +45,71 @@ class OutageTracker:
     # This state machine intentionally exposes one operation: observing status.
     # pylint: disable=too-few-public-methods
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        recovery_threshold: int = DEFAULT_RECOVERY_THRESHOLD,
+        outage_started: datetime | None = None,
+    ) -> None:
         """Initialize without a previous availability observation."""
-        self._is_available: bool | None = None
-        self._outage_started: datetime | None = None
+        if failure_threshold < 1 or recovery_threshold < 1:
+            raise ValueError("thresholds must be greater than zero")
+        self._failure_threshold = failure_threshold
+        self._recovery_threshold = recovery_threshold
+        self._consecutive_failures = 0
+        self._consecutive_recoveries = 0
+        self._pending_outage_started: datetime | None = None
+        self._is_available = False if outage_started is not None else None
+        self._outage_started = outage_started
 
     def observe(self, is_available: bool, at: datetime) -> str | None:
         """Return an event message when availability changes."""
-        if self._is_available == is_available:
+        if not is_available:
+            self._consecutive_recoveries = 0
+            self._consecutive_failures += 1
+            if self._pending_outage_started is None:
+                self._pending_outage_started = at
+
+            if (
+                self._is_available is not False
+                and self._consecutive_failures >= self._failure_threshold
+            ):
+                self._is_available = False
+                self._outage_started = self._pending_outage_started
+                self._pending_outage_started = None
+                return (
+                    f"OUTAGE STARTED at "
+                    f"{self._outage_started.isoformat(timespec='seconds')}"
+                )
             return None
 
-        previous_status = self._is_available
-        self._is_available = is_available
+        self._consecutive_failures = 0
+        self._pending_outage_started = None
+        if self._is_available is None:
+            self._is_available = True
+            return None
 
-        if not is_available:
-            self._outage_started = at
-            return f"OUTAGE STARTED at {at.isoformat(timespec='seconds')}"
+        if self._is_available is True:
+            self._consecutive_recoveries = 0
+            return None
 
-        if previous_status is False and self._outage_started is not None:
+        self._consecutive_recoveries += 1
+        if self._consecutive_recoveries >= self._recovery_threshold:
+            self._is_available = True
             duration = int((at - self._outage_started).total_seconds())
             started = self._outage_started.isoformat(timespec="seconds")
             self._outage_started = None
+            self._consecutive_recoveries = 0
             return (
                 f"CONNECTION RESTORED at {at.isoformat(timespec='seconds')}; "
                 f"outage_started={started}; duration={format_duration(duration)}"
             )
-
         return None
+
+    @property
+    def outage_started(self) -> datetime | None:
+        """Return the start timestamp of the active outage, if any."""
+        return self._outage_started
 
 
 def format_duration(total_seconds: int) -> str:
@@ -119,6 +163,17 @@ def positive_float(value: str) -> float:
     except ValueError as exc:
         raise argparse.ArgumentTypeError("must be a number greater than zero") from exc
     if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def positive_int(value: str) -> int:
+    """Parse a positive integer for CLI thresholds and log settings."""
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer greater than zero") from exc
+    if number <= 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return number
 
@@ -242,26 +297,117 @@ def make_parser() -> argparse.ArgumentParser:
         help="default gateway IPv4 address to ping (detected automatically if omitted)",
     )
     parser.add_argument(
+        "--failure-threshold",
+        type=positive_int,
+        default=DEFAULT_FAILURE_THRESHOLD,
+        help=(
+            "consecutive failed checks before outage "
+            f"(default: {DEFAULT_FAILURE_THRESHOLD})"
+        ),
+    )
+    parser.add_argument(
+        "--recovery-threshold",
+        type=positive_int,
+        default=DEFAULT_RECOVERY_THRESHOLD,
+        help=(
+            "consecutive successful checks before recovery "
+            f"(default: {DEFAULT_RECOVERY_THRESHOLD})"
+        ),
+    )
+    parser.add_argument(
         "--log-file",
         type=Path,
         default=Path("network-monitor.log"),
         help="log file path (default: ./network-monitor.log)",
     )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        help="persist active outage state (default: LOG_FILE.log.state.json)",
+    )
+    parser.add_argument(
+        "--log-max-bytes",
+        type=positive_int,
+        default=DEFAULT_LOG_MAX_BYTES,
+        help=f"rotate log after this many bytes (default: {DEFAULT_LOG_MAX_BYTES})",
+    )
+    parser.add_argument(
+        "--log-backups",
+        type=positive_int,
+        default=DEFAULT_LOG_BACKUPS,
+        help=f"number of rotated log backups to keep (default: {DEFAULT_LOG_BACKUPS})",
+    )
     return parser
 
 
-def configure_logging(log_file: Path) -> None:
+def configure_logging(
+    log_file: Path, max_bytes: int, backup_count: int
+) -> None:
     """Configure append-only file logging and console output."""
     log_file.parent.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter(
         "%(asctime)s %(levelname)s %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     )
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler = RotatingFileHandler(
+        log_file,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+    )
     file_handler.setFormatter(formatter)
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
     logging.basicConfig(level=logging.INFO, handlers=[file_handler, console_handler])
+
+
+def load_outage_state(state_file: Path) -> datetime | None:
+    """Load an active outage timestamp from disk."""
+    logger = logging.getLogger("network_monitor")
+    if not state_file.exists():
+        return None
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        outage_started = datetime.fromisoformat(state["outage_started"])
+        if outage_started.tzinfo is None:
+            raise ValueError("outage_started must include timezone information")
+        logger.warning(
+            "active outage state loaded from restart; outage_started=%s",
+            outage_started.isoformat(timespec="seconds"),
+        )
+        return outage_started
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("could not load outage state %s: %s", state_file, exc)
+        return None
+
+
+def save_outage_state(state_file: Path, outage_started: datetime | None) -> None:
+    """Persist the active outage timestamp atomically."""
+    if outage_started is None:
+        return
+    logger = logging.getLogger("network_monitor")
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary_file = state_file.with_name(f".{state_file.name}.tmp")
+        temporary_file.write_text(
+            json.dumps(
+                {"outage_started": outage_started.isoformat(timespec="seconds")},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        temporary_file.replace(state_file)
+    except OSError as exc:
+        logger.warning("could not save outage state %s: %s", state_file, exc)
+
+
+def clear_outage_state(state_file: Path) -> None:
+    """Remove the persisted active outage state."""
+    logger = logging.getLogger("network_monitor")
+    try:
+        state_file.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("could not clear outage state %s: %s", state_file, exc)
 
 
 def run_monitor(
@@ -269,10 +415,18 @@ def run_monitor(
     interval: float,
     timeout: float,
     gateway: str | None,
+    failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+    recovery_threshold: int = DEFAULT_RECOVERY_THRESHOLD,
+    state_file: Path | None = None,
 ) -> None:
     """Run periodic gateway and internet checks until interrupted."""
     logger = logging.getLogger("network_monitor")
-    tracker = OutageTracker()
+    outage_started = load_outage_state(state_file) if state_file else None
+    tracker = OutageTracker(
+        failure_threshold=failure_threshold,
+        recovery_threshold=recovery_threshold,
+        outage_started=outage_started,
+    )
     logger.info(
         "monitor started interval=%.1fs timeout=%.1fs targets=%s",
         interval,
@@ -309,8 +463,12 @@ def run_monitor(
             if event:
                 if not available:
                     logger.warning(event)
+                    if state_file:
+                        save_outage_state(state_file, tracker.outage_started)
                 else:
                     logger.info(event)
+                    if state_file:
+                        clear_outage_state(state_file)
 
             remaining = interval - (time.monotonic() - cycle_started)
             if remaining > 0:
@@ -322,8 +480,11 @@ def run_monitor(
 def main(argv: list[str] | None = None) -> None:
     """Parse command-line arguments and start the monitor."""
     args = make_parser().parse_args(argv)
-    configure_logging(args.log_file)
+    configure_logging(args.log_file, args.log_max_bytes, args.log_backups)
     targets = args.target if args.target else list(DEFAULT_TARGETS)
+    state_file = args.state_file
+    if state_file is None:
+        state_file = Path(f"{args.log_file}.state.json")
     gateway = args.gateway
     if gateway is None:
         try:
@@ -332,7 +493,15 @@ def main(argv: list[str] | None = None) -> None:
             logging.getLogger("network_monitor").warning(
                 "could not detect default gateway: %s", exc
             )
-    run_monitor(targets, args.interval, args.timeout, gateway)
+    run_monitor(
+        targets,
+        args.interval,
+        args.timeout,
+        gateway,
+        args.failure_threshold,
+        args.recovery_threshold,
+        state_file,
+    )
 
 
 if __name__ == "__main__":
